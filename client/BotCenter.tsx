@@ -655,10 +655,10 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
           label:
             chat.chatType === "p2p"
               ? peerName
-                ? `单聊 · ${peerName}`
-                : `单聊 ${chat.chatId}`
+                ? `私聊 · ${peerName}`
+                : `私聊 · ${chat.chatId}`
               : `会话 ${chat.chatId}`,
-          note: [organization || fallback, "最近有人给机器人发过消息"].filter(Boolean).join(" · "),
+          note: [organization || fallback, "最近收到消息"].filter(Boolean).join(" · "),
           chatName: peerName,
         };
       }),
@@ -776,7 +776,7 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
         <Text style={{ fontSize: 11, fontWeight: "700", color: colors().foregroundMuted, paddingHorizontal: 9, paddingVertical: 4 }}>
           会话绑定（{draft.chats.length}）
         </Text>
-        {navRow("add", PAGE_ICONS.add, "添加会话", "浏览机器人可见的会话", selection.kind === "add", () => setSelection({ kind: "add" }))}
+        {navRow("add", PAGE_ICONS.add, "添加会话", "飞书私聊和群聊", selection.kind === "add", () => setSelection({ kind: "add" }))}
         {draft.chats.map((binding) => {
           const providerLabel = binding.provider.trim()
             ? findProvider(providers, binding.provider)?.label ?? binding.provider
@@ -794,7 +794,7 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
 
   const pageTitle =
     selection.kind === "binding" ? (selectedBinding ? bindingDisplayName(selectedBinding) : "会话绑定")
-    : selection.kind === "add" ? "添加会话绑定"
+    : selection.kind === "add" ? "添加飞书会话"
     : showStatus ? "运行状态"
     : selection.kind === "credentials" ? "飞书应用凭证"
     : selection.kind === "issues" ? "问题跟踪"
@@ -1601,7 +1601,7 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
           </Text>
           <Text style={{ color: colors().foregroundMuted, fontSize: 13, textAlign: "center" }}>
             {draft.chats.length === 0
-              ? "点左侧「＋ 添加会话」把机器人所在的飞书群绑定到 provider；绑定后群里 @ 机器人即可使用。"
+              ? "通过「添加会话」绑定飞书私聊或群聊，选择 Provider 后保存。私聊直接发消息，群里 @ 机器人。"
               : "从左侧选择会话编辑 provider、模型与权限，或在「设置」里查看运行状态。"}
           </Text>
         </View>

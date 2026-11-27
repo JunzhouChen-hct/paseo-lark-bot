@@ -611,10 +611,13 @@ export function AddChatPicker({
 }) {
   return (
     <ScrollView contentContainerStyle={{ padding: 18, gap: 10, maxWidth: 934, width: "100%", alignSelf: "center" }}>
-      <CardTitle text="可添加的会话" />
+      <CardTitle
+        text="可添加的会话"
+        hint="先在飞书给机器人发一条私聊消息，或把机器人加入目标群，再点设置列表顶部的刷新图标。"
+      />
       {addable.length === 0 ? (
         <Text style={{ color: colors().foregroundMuted, fontSize: 13, marginTop: 4 }}>
-          没有可选会话：先把机器人拉进飞书群，或等有人给机器人发过消息后回到列表页点「刷新」。
+          暂无可添加的会话。已绑定的私聊和群聊可以从「会话绑定」列表打开。
         </Text>
       ) : (
         addable.map((chat) => (
