@@ -417,8 +417,7 @@ export default function contribute(server: PluginServerContext) {
     reactionConsumerCli = null;
   };
 
-  // Start or stop the event consumers to match the current bindings; a changed
-  // lark-cli path rebuilds them so the child processes pick up the new binary.
+  // 会话发现依赖消息监听，即使尚未配置任何绑定也需要保持监听。
   const syncConsumer = async (): Promise<void> => {
     const values = await readValues();
     if (disposed) return;
@@ -432,10 +431,6 @@ export default function contribute(server: PluginServerContext) {
     const cliPath = resolveLarkCli(values.larkCliPath);
     await applyCredentials(values, cliPath);
     if (disposed) return;
-    if (values.chats.length === 0) {
-      await stopConsumers();
-      return;
-    }
     if (!cliPath) return;
     if (consumer && consumerCli === cliPath) {
       consumer.start();
