@@ -1,5 +1,7 @@
 import { useState } from "react";
 import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
+import { openExternalUrl } from "@getpaseo/plugin/client";
+import { useToast } from "@getpaseo/plugin/client/react-native";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import type { LarkBotChatMember, LarkBotProviderInfo } from "../shared/contracts.ts";
 import {
@@ -43,6 +45,26 @@ export interface MemberCatalogState {
   loading: boolean;
   members: LarkBotChatMember[];
   error: string | null;
+  authorizationUrl?: string;
+}
+
+export function MemberCatalogError({ catalog }: { catalog?: MemberCatalogState }) {
+  const toast = useToast();
+  if (!catalog?.error) return null;
+  const { authorizationUrl } = catalog;
+  return (
+    <View style={{ gap: 6, alignItems: "flex-start" }}>
+      <Text style={{ color: colors().statusDanger, fontSize: 12 }}>
+        {catalog.error} 也可手动填写 open_id。
+      </Text>
+      {authorizationUrl ? (
+        <PrimaryButton
+          label="前往飞书授权"
+          onPress={() => void openExternalUrl(authorizationUrl).catch(() => toast.error("无法打开飞书授权页面"))}
+        />
+      ) : null}
+    </View>
+  );
 }
 
 /** Provider ids can be `provider/model`; the picker lists the bare id. */
@@ -558,11 +580,7 @@ export function BindingEditor({
             subtle
           />
         </View>
-        {memberCatalog?.error ? (
-          <Text style={{ color: colors().statusDanger, fontSize: 12 }}>
-            读取群成员失败：{memberCatalog.error}。仍可手动填写 open_id。
-          </Text>
-        ) : null}
+        <MemberCatalogError catalog={memberCatalog} />
         {addableMembers.length > 0 ? (
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
             {addableMembers.slice(0, 50).map((member) => (

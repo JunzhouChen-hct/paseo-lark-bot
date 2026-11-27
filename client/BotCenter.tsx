@@ -25,6 +25,7 @@ import {
 import {
   AddChatPicker,
   BindingEditor,
+  MemberCatalogError,
   findProvider,
   type MemberCatalogState,
 } from "./BindingEditor.tsx";
@@ -478,7 +479,7 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
         const result = await chatMembersRpc({ chatId });
         setMemberCatalogs((current) => ({
           ...current,
-          [chatId]: { loading: false, members: result.members, error: result.error },
+          [chatId]: { loading: false, ...result },
         }));
       } catch (error) {
         setMemberCatalogs((current) => ({
@@ -486,7 +487,7 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
           [chatId]: {
             loading: false,
             members: current[chatId]?.members ?? [],
-            error: error instanceof Error ? error.message : String(error),
+            error: `读取群成员失败：${error instanceof Error ? error.message : String(error)}`,
           },
         }));
       }
@@ -1354,11 +1355,7 @@ export function BotCenterSurface(props: PluginSurfaceProps) {
                             subtle
                           />
                         </View>
-                        {memberCatalog?.error ? (
-                          <Text style={{ color: colors().statusDanger, fontSize: 12 }}>
-                            读取群成员失败：{memberCatalog.error}。仍可手动填写 open_id。
-                          </Text>
-                        ) : null}
+                        <MemberCatalogError catalog={memberCatalog} />
                         {addableAcceptUsers.length > 0 ? (
                           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
                             {addableAcceptUsers.slice(0, 50).map((member) => (

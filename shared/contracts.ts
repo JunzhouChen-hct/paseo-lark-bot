@@ -74,6 +74,7 @@ export const larkBotChatMembersRpc = defineRpc({
   output: z.object({
     members: z.array(z.object({ openId: z.string(), name: z.string() })),
     error: z.string().nullable(),
+    authorizationUrl: z.string().url().optional(),
   }),
 });
 

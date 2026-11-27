@@ -18,6 +18,7 @@ import {
   type LarkReactionEvent,
 } from "./server/lark-events.ts";
 import {
+  ChatMembersAuthorizationError,
   applyAppCredentials,
   listChatMembers,
   listChats,
@@ -592,11 +593,14 @@ export default function contribute(server: PluginServerContext) {
   server.handle(larkBotChatMembersRpc, async (input) => {
     const values = await readValues();
     const cliPath = resolveLarkCli(values.larkCliPath);
-    if (!cliPath) return { members: [], error: "找不到 lark-cli" };
+    if (!cliPath) return { members: [], error: "读取群成员失败：找不到 lark-cli" };
     try {
       return { members: await listChatMembers(cliPath, input.chatId), error: null };
     } catch (error) {
-      return { members: [], error: error instanceof Error ? error.message : String(error) };
+      if (error instanceof ChatMembersAuthorizationError) {
+        return { members: [], error: error.message, authorizationUrl: error.authorizationUrl };
+      }
+      return { members: [], error: `读取群成员失败：${error instanceof Error ? error.message : String(error)}` };
     }
   });
 

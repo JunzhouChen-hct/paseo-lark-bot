@@ -10,11 +10,12 @@ const execFileAsync = promisify(execFile);
 
 const CLI_TIMEOUT_MS = 25_000;
 const CLI_MAX_BUFFER = 4 * 1024 * 1024;
+const LARK_MISSING_SCOPE = 99991672;
 
 export interface LarkPayload {
   ok?: boolean;
   data?: Record<string, unknown>;
-  error?: { message?: string; hint?: string };
+  error?: { message?: string; hint?: string; code?: number; subtype?: string; console_url?: string };
 }
 
 /**
@@ -358,6 +359,23 @@ export interface LarkChatMember {
   name: string;
 }
 
+export class ChatMembersAuthorizationError extends Error {
+  readonly authorizationUrl?: string;
+
+  constructor(consoleUrl?: string) {
+    super("需要授权。请为机器人开通「查看群成员」（im:chat.members:read），发布新版本后重试。");
+    if (typeof consoleUrl !== "string" || !consoleUrl) return;
+    try {
+      const url = new URL(consoleUrl);
+      if (url.origin === "https://open.feishu.cn" && !url.username && !url.password) {
+        this.authorizationUrl = consoleUrl;
+      }
+    } catch {
+      // 无效链接保留权限提示。
+    }
+  }
+}
+
 /** Human members of a chat, for the settings UI allowlist picker. */
 export async function listChatMembers(cliPath: string, chatId: string): Promise<LarkChatMember[]> {
   const payload = await runCli(
@@ -367,6 +385,8 @@ export async function listChatMembers(cliPath: string, chatId: string): Promise<
       "+chat-members-list",
       "--chat-id",
       chatId,
+      "--as",
+      "bot",
       "--member-types",
       "user",
       "--page-all",
@@ -374,7 +394,14 @@ export async function listChatMembers(cliPath: string, chatId: string): Promise<
       "json",
     ],
     "拉取群成员",
-  );
+  ).catch((error: Error & { stdout?: string; stderr?: string }) => {
+    const details = parseLarkJson(error.stderr ?? "")?.error ?? parseLarkJson(error.stdout ?? "")?.error;
+    if (details?.code === LARK_MISSING_SCOPE || details?.subtype === "app_scope_not_applied") {
+      throw new ChatMembersAuthorizationError(details.console_url);
+    }
+    const message = typeof details?.message === "string" ? details.message.split("\n", 1)[0]?.slice(0, 200) : undefined;
+    throw new Error(message || "请检查机器人是否已加入群聊，以及 lark-cli 是否连接正常");
+  });
   // The shortcut returns separate users[] / bots[] buckets; only users can be
   // allowlisted, and --page-all already walked the pages.
   const items = (payload.data as { users?: unknown } | undefined)?.users;
