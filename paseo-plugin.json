@@ -1,0 +1,7 @@
+{
+  "id": "lark-bot-sessions",
+  "name": "lark-bot",
+  "requirements": {
+    "paseo": ">=0.17.0"
+  }
+}
