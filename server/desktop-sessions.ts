@@ -62,7 +62,6 @@ interface ResultCard {
 }
 interface CardState {
   owner: Owner;
-  at: number;
   messageId?: string;
   choices?: string[];
   agents?: Agent[];
@@ -78,7 +77,6 @@ interface CardState {
 
 const PAGE_SIZE = 7;
 const HISTORY_SIZE = 16;
-const CARD_TTL_MS = 30 * 60_000;
 const MAX_CARDS = 300;
 const TURN_TIMEOUT_MS = 60 * 60_000;
 const TURN_WAIT_MS = 15_000;
@@ -94,6 +92,7 @@ const ALL_FILTER_OPTIONS = "all";
 const FILTER_LABELS = { project: "项目", workspace: "工作区" } as const;
 type ListFilter = keyof typeof FILTER_LABELS;
 const ACTION_KEY = "paseoSessions";
+const CARD_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const ACTION_NAMES = ["select", "project", "workspace", "list", "refresh", "back", "next", "history", "older", "clear"] as const;
 type Action = typeof ACTION_NAMES[number];
 type ButtonStyle = "default" | "primary_filled" | "danger_filled";
@@ -200,6 +199,7 @@ function readSelections(path?: string): Map<string, string> {
 export function createDesktopSessions(paseo: Paseo, storePath?: string) {
   const selections = readSelections(storePath);
   const cards = new Map<string, CardState>();
+  const cardSends = new Map<string, Promise<void>>();
   const updates = new Map<string, Promise<void>>();
   const runs = new Map<string, PendingTurn>();
   const queues = new Map<string, DesktopRequest[]>();
@@ -267,20 +267,32 @@ export function createDesktopSessions(paseo: Paseo, storePath?: string) {
 
   async function openCard(owner: Owner, reply: Reply, seed: string, build: (id: string, state: CardState) => Card | Promise<Card>) {
     if (disposed) return;
-    const id = randomUUID();
-    const state: CardState = { owner, at: Date.now() };
-    for (const [key, entry] of cards) {
-      if (Date.now() - entry.at > CARD_TTL_MS) cards.delete(key);
-    }
-    if (cards.size >= MAX_CARDS) cards.delete(cards.keys().next().value!);
-    cards.set(id, state);
-    try {
-      const messageId = await reply.card(await build(id, state), "ls-" + createHash("sha256").update(seed).digest("hex").slice(0, 40));
+    const ownerKey = keyFor(owner);
+    const previous = cardSends.get(ownerKey) ?? Promise.resolve();
+    const send = previous.catch(() => undefined).then(async () => {
+      if (disposed) return;
+      const id = randomUUID();
+      const state: CardState = { owner };
+      const payload = await build(id, state);
+      if (disposed) return;
+      const messageId = await reply.card(payload, "ls-" + createHash("sha256").update(seed).digest("hex").slice(0, 40));
       if (!messageId) throw new Error("飞书未返回卡片消息 ID");
+      if (disposed) return;
       state.messageId = messageId;
-    } catch (error) {
-      cards.delete(id);
-      throw error;
+      for (const [priorId, prior] of cards) {
+        if (keyFor(prior.owner) !== ownerKey) continue;
+        if (prior.messageId === messageId) return;
+        cards.delete(priorId);
+        break;
+      }
+      if (cards.size >= MAX_CARDS) cards.delete(cards.keys().next().value!);
+      cards.set(id, state);
+    });
+    cardSends.set(ownerKey, send);
+    try {
+      await send;
+    } finally {
+      if (cardSends.get(ownerKey) === send) cardSends.delete(ownerKey);
     }
   }
 
@@ -315,7 +327,7 @@ export function createDesktopSessions(paseo: Paseo, storePath?: string) {
     };
   }
 
-  function listCard(id: string, state: CardState) {
+  function listCard(id: string, state: CardState, notice?: string) {
     const agents = state.agents ?? [];
     const projects = new Map(agents.map((agent) => [filterOption(agent, "project"), agent.projectName]));
     if (state.project && !projects.has(state.project)) state.project = undefined;
@@ -335,6 +347,7 @@ export function createDesktopSessions(paseo: Paseo, storePath?: string) {
     const elements: Card[] = [
       text(active ? "当前会话 · " + compact(title(active), 100) : "当前会话 · 主会话"),
     ];
+    if (notice) elements.push(text(notice));
     if (projects.size) elements.push(filterSelect(id, "project", projects, state.project));
     if (workspaces.size) elements.push(filterSelect(id, "workspace", workspaces, state.workspace));
     if (page.length) {
@@ -364,7 +377,7 @@ export function createDesktopSessions(paseo: Paseo, storePath?: string) {
     return card(`Paseo 会话 · ${pageNumber + 1}/${pageCount}`, elements);
   }
 
-  async function showList(owner: Owner, reply: Reply, seed: string, requestedPage = 1) {
+  async function showList(owner: Owner, reply: Reply, seed: string, requestedPage = 1, notice?: string) {
     const agents = await listAgents();
     const last = Math.max(1, Math.ceil(agents.length / PAGE_SIZE));
     const page = Math.min(last, Math.max(1, requestedPage));
@@ -372,15 +385,15 @@ export function createDesktopSessions(paseo: Paseo, storePath?: string) {
       await openCard(owner, reply, seed + ":list", (id, state) => {
         state.agents = agents;
         state.page = page - 1;
-        return listCard(id, state);
+        return listCard(id, state, notice);
       });
     } catch {
       const lines = agents.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE).map((agent) =>
         `${agent.id.slice(0, 8)} · ${compact(title(agent), 65)} · ${status(agent)}`);
       await reply.text([
         `Paseo 会话 · ${page}/${last}`, lines.join("\n") || "暂无可用会话。",
-        "用 /agents <页码> 翻页，/use <ID> 选择会话。",
-      ].join("\n\n"));
+        notice, "用 /agents <页码> 翻页，/use <ID> 选择会话，/use off 取消绑定。",
+      ].filter(Boolean).join("\n\n"));
     }
   }
 
@@ -666,8 +679,9 @@ export function createDesktopSessions(paseo: Paseo, storePath?: string) {
     if (!event.action_value) return null;
     try {
       const value = JSON.parse(event.action_value);
-      if (typeof value?.[ACTION_KEY] === "string" && ACTION_NAMES.includes(value.action)) {
-        return { id: value[ACTION_KEY] as string, name: value.action as Action };
+      const id = value?.[ACTION_KEY];
+      if (typeof id === "string" && CARD_ID.test(id) && ACTION_NAMES.includes(value.action)) {
+        return { id, name: value.action as Action };
       }
     } catch {
       return null;
@@ -677,33 +691,65 @@ export function createDesktopSessions(paseo: Paseo, storePath?: string) {
 
   async function handleAction(event: LarkCardActionEvent, reply: Reply, parsed: NonNullable<ReturnType<typeof parseAction>>) {
     const { id, name } = parsed;
-    const state = cards.get(id);
-    if (disposed || !state || state.messageId !== event.message_id || state.owner.chat !== event.chat_id ||
-        state.owner.user !== event.operator_id || Date.now() - state.at > CARD_TTL_MS) return;
+    const cached = cards.get(id);
+    if (disposed || (cached && (cached.messageId !== event.message_id || cached.owner.chat !== event.chat_id ||
+        cached.owner.user !== event.operator_id))) return;
+    const owner = cached?.owner ?? { chat: event.chat_id, user: event.operator_id };
+    const seed = event.event_id || event.message_id + ":" + randomUUID();
+    let cleared = false;
     const previous = updates.get(id) ?? Promise.resolve();
     const next = previous.catch(() => undefined).then(async () => {
-      if (disposed) return;
+      if (!(await reply.allowed()) || disposed) return;
+      const state = cards.get(id);
+      if (state) {
+        cards.delete(id);
+        cards.set(id, state);
+      }
+      if (name === "clear") {
+        const current = selected(owner);
+        if (!current) {
+          await reply.text("当前已回到主会话。");
+          return;
+        }
+        const revision = bindingRevision(owner);
+        const canClear = state?.result ? state.result.bindingRevision === revision
+          : state?.shownSelection === current && state.shownRevision === revision;
+        if (!canClear) {
+          await showList(owner, reply, seed, 1, "请在这张新卡片确认当前会话，再点「取消绑定」。");
+          return;
+        }
+        setSelected(owner);
+        cleared = true;
+      }
+      if (!state) {
+        const notice = name === "list" || name === "refresh" ? undefined : "这张卡片的状态已失效，请在新列表操作。";
+        await showList(owner, reply, seed, 1, notice);
+        return;
+      }
       const draft = { ...state };
       if (name === "list" && state.result) {
-        await showList(state.owner, reply, event.event_id || event.message_id + ":list");
+        await showList(owner, reply, seed);
         return;
+      }
+      if (name === "select") {
+        const option = event.option;
+        if (!option || !state.choices?.includes(option)) return;
+        const agents = await listAgents();
+        if (!agents.some((agent) => agent.id === option) || !(await reply.allowed()) || disposed) return;
+        if (cards.get(id) !== state) {
+          await showList(owner, reply, seed, 1, "请在这张新卡片选择会话。");
+          return;
+        }
+        setSelected(owner, option);
+        if (state.result) draft.agents = resultAgents(agents, option);
       }
       if (state.result) {
         if (name === "refresh") {
           draft.agents = resultAgents(await listAgents(), selected(state.owner));
-        } else if (name === "select") {
-          if (!event.option || !state.choices?.includes(event.option)) return;
-          const agents = await listAgents();
-          if (!agents.some((agent) => agent.id === event.option)) return;
-          setSelected(state.owner, event.option);
-          draft.agents = resultAgents(agents, event.option);
         } else if (name === "clear") {
-          if (selected(state.owner) && state.result.bindingRevision === bindingRevision(state.owner)) {
-            setSelected(state.owner);
-            state.unbound = true;
-            draft.unbound = true;
-          }
-        } else {
+          state.unbound = true;
+          draft.unbound = true;
+        } else if (name !== "select") {
           return;
         }
         await reply.patch(event.message_id, renderResult(id, draft));
@@ -730,15 +776,7 @@ export function createDesktopSessions(paseo: Paseo, storePath?: string) {
         draft[name] = option === ALL_FILTER_OPTIONS ? undefined : option;
         if (draft.project !== state.project) draft.workspace = undefined;
         draft.page = 0;
-      } else if (name === "select") {
-        if (!event.option || !state.choices?.includes(event.option)) return;
-        if (!(await listAgents()).some((agent) => agent.id === event.option)) return;
-        setSelected(state.owner, event.option);
-      } else if (name === "clear") {
-        if (!state.shownSelection || state.shownSelection !== selected(state.owner) ||
-            state.shownRevision !== bindingRevision(state.owner)) return;
-        setSelected(state.owner);
-      } else {
+      } else if (name !== "clear" && name !== "select") {
         if (!state.agents || (name !== "next" && name !== "back")) return;
         draft.page = (state.page ?? 0) + (name === "next" ? 1 : -1);
       }
@@ -749,6 +787,13 @@ export function createDesktopSessions(paseo: Paseo, storePath?: string) {
     updates.set(id, next);
     try {
       await next;
+    } catch (error) {
+      if (!disposed) {
+        await reply.text(cleared
+          ? "已取消绑定，后续消息将进入主会话。"
+          : "卡片更新失败，请发送 /agents 打开新的会话列表。");
+      }
+      throw error;
     } finally {
       if (updates.get(id) === next) updates.delete(id);
     }
@@ -767,6 +812,7 @@ export function createDesktopSessions(paseo: Paseo, storePath?: string) {
       }
       queues.clear();
       cards.clear();
+      cardSends.clear();
     },
   };
 }

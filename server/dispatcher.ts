@@ -2324,7 +2324,8 @@ export function createDispatcher(options: DispatcherOptions) {
         const values = await currentValues();
         const binding = values.chats.find((entry) => entry.chatId === event.chat_id);
         const cliPath = cliPathFor(values);
-        if (values.enabled && cliPath && binding && desktopAccess(binding, event.operator_id)) {
+        if (values.enabled && cliPath && binding && chatTypes.get(event.chat_id) !== "group" &&
+            desktopAccess(binding, event.operator_id)) {
           const reply = desktopReply(cliPath, event.message_id, values, binding, event.operator_id);
           await desktopSessions.handleAction(event, reply, desktopAction);
         }
