@@ -7,6 +7,7 @@ import {
   listChatBots,
   listChatDirectory,
   readBotOpenId,
+  readMergedRawContent,
   readMessageDetail,
   readRawContent,
   removeReaction,
@@ -23,7 +24,6 @@ import {
 } from "./lark.ts";
 import {
   collectImageKeys,
-  collectPostFiles,
   downloadMessageResource,
   extractVideoFrames,
   persistMediaFile,
@@ -92,6 +92,15 @@ import { splitReply } from "./split.ts";
 import { SlidingWindowLimiter, formatRetryAfter } from "./rate-limit.ts";
 import { parseCommand, runCommand, type ParsedCommand } from "./commands.ts";
 import { createDesktopSessions, type DesktopPayload } from "./desktop-sessions.ts";
+import {
+  createDesktopAttachments,
+  desktopResources,
+  DESKTOP_ATTACHMENT_TYPES,
+  MAX_DESKTOP_ATTACHMENTS,
+  postInstruction,
+  withDesktopAttachments,
+  type AttachmentOwner,
+} from "./desktop-attachments.ts";
 import { createProgressTracker, type ProgressTracker } from "./progress.ts";
 import { createCronScheduler, type CronJob } from "./cron.ts";
 import { createOutboxWatcher, isInsideRoots, type OutboxRequest } from "./attachments.ts";
@@ -230,8 +239,6 @@ export interface DispatcherOptions {
 const UNMATCHED_KEEP = 20;
 /** Images attached per turn, and cached per message, respectively. */
 const MAX_IMAGES_PER_TURN = 4;
-const BOUND_ATTACHMENT_TYPES = new Set(["image", "file", "media", "audio"]);
-const MAX_BOUND_ATTACHMENTS = 8;
 const MAX_BOUND_ATTACHMENT_BYTES = 50 * 1024 * 1024;
 const MAX_BOUND_INLINE_IMAGE_BYTES = 15 * 1024 * 1024;
 const ATTACHMENT_MIME: Record<string, string> = {
@@ -361,6 +368,9 @@ export function createDispatcher(options: DispatcherOptions) {
       log("无法读取 Paseo 续聊绑定，续聊命令暂不可用");
     }
   }
+  const desktopAttachments = createDesktopAttachments(
+    options.pluginDataDir && join(options.pluginDataDir, "desktop-attachments.json"), now,
+  );
 
   let cachedBotOpenId: string | null = null;
   let openIdLoaded = false;
@@ -1503,8 +1513,6 @@ export function createDispatcher(options: DispatcherOptions) {
   ): Promise<DesktopPayload | null> {
     const { message_id: messageId, message_type: kind } = event;
     if (kind === "text") return prompt ? { prompt } : null;
-    const files = new Map<string, string>();
-    const images = new Set<string>();
     const generatedPaths: string[] = [];
     const discard = () => {
       for (const path of generatedPaths) {
@@ -1514,25 +1522,14 @@ export function createDispatcher(options: DispatcherOptions) {
     try {
       const raw = await readRaw(cliPath, messageId);
       if (!raw) throw new Error("缺少飞书原消息内容");
-      if (kind === "post") {
-        collectImageKeys(raw, images);
-        collectPostFiles(raw, files);
-      } else if (kind === "image" && typeof raw.image_key === "string") {
-        images.add(raw.image_key);
-      } else if (BOUND_ATTACHMENT_TYPES.has(kind) && typeof raw.file_key === "string") {
-        files.set(raw.file_key, typeof raw.file_name === "string" ? raw.file_name : "");
-      }
-      const resources = [
-        ...[...images].map((fileKey) => ({ fileKey, type: "image" as const, name: "" })),
-        ...[...files].map(([fileKey, name]) => ({ fileKey, type: "file" as const, name })),
-      ];
+      const resources = desktopResources(kind, raw);
       if (resources.length === 0) {
         if (kind === "post" && prompt) return { prompt };
         await reply.text("没有找到可发送的附件或文字。");
         return null;
       }
-      if (resources.length > MAX_BOUND_ATTACHMENTS) {
-        await reply.text(`单条消息最多发送 ${MAX_BOUND_ATTACHMENTS} 个附件，请分开发送。`);
+      if (resources.length > MAX_DESKTOP_ATTACHMENTS) {
+        await reply.text(`单条消息最多发送 ${MAX_DESKTOP_ATTACHMENTS} 个附件，请分开发送。`);
         return null;
       }
       const inline: NonNullable<DesktopPayload["images"]> = [];
@@ -1629,6 +1626,36 @@ export function createDispatcher(options: DispatcherOptions) {
     };
   }
 
+  async function recordDesktopAttachments(
+    cliPath: string, owner: AttachmentOwner, event: LarkMessageEvent,
+    reply: ReturnType<typeof desktopReply>,
+  ): Promise<void> {
+    try {
+      const { message_type: kind, message_id: messageId } = event;
+      const parts = kind === "merge_forward"
+        ? await readMergedRawContent(cliPath, messageId)
+        : [{ kind, body: await readRaw(cliPath, messageId) }];
+      const unique = new Map<string, ReturnType<typeof desktopResources>[number]>();
+      for (const part of parts) {
+        if (!part.body) continue;
+        for (const resource of desktopResources(part.kind, part.body)) {
+          const key = resource.type + ":" + resource.fileKey;
+          if (resource.name || !unique.has(key)) unique.set(key, resource);
+        }
+      }
+      if (!unique.size) {
+        await reply.text("这条消息里没有找到可登记的附件。请单独转发文件、图片、语音或视频。");
+      } else if (unique.size > MAX_DESKTOP_ATTACHMENTS) {
+        await reply.text(`单条消息最多登记 ${MAX_DESKTOP_ATTACHMENTS} 个附件，请分开发送。`);
+      } else if (await reply.allowed()) {
+        await reply.text(desktopAttachments.record(owner, messageId, [...unique.values()]));
+      }
+    } catch (error) {
+      log("登记飞书附件失败", error instanceof Error ? error.message : String(error));
+      await reply.text("附件登记失败，请重发附件。若仍失败，请查看插件的运行日志。");
+    }
+  }
+
   async function handleDesktopMessage(
     cliPath: string, values: BotValues, binding: ChatBinding,
     event: LarkMessageEvent, command: ParsedCommand | null,
@@ -1636,6 +1663,7 @@ export function createDispatcher(options: DispatcherOptions) {
     if (!desktopSessions || event.chat_type !== "p2p" || event.sender_type !== "user" ||
         !desktopAccess(binding, event.sender_id)) return false;
     const owner = { chat: event.chat_id, user: event.sender_id };
+    const attachmentOwner = { ...owner, app: values.appId.trim() || cachedBotOpenId || "" };
     const reply = desktopReply(cliPath, event.message_id, values, binding, event.sender_id);
     const selected = desktopSessions.selected(owner);
     const name = command?.name;
@@ -1663,6 +1691,14 @@ export function createDispatcher(options: DispatcherOptions) {
     }
     if (!name && !selected) return false;
 
+    const kind = event.message_type;
+    const eventPrompt = extractPrompt(event);
+    const instruction = kind === "post" ? postInstruction(eventPrompt) : eventPrompt;
+    if (!name && (DESKTOP_ATTACHMENT_TYPES.has(kind) || (kind === "post" && !instruction))) {
+      await recordDesktopAttachments(cliPath, attachmentOwner, event, reply);
+      return true;
+    }
+
     const match = /^(\S+)\s+([\s\S]+)$/.exec(args);
     if (name === "send" && !match) {
       await reply.text("用法：/send <会话 ID 或前缀> <消息>");
@@ -1680,25 +1716,35 @@ export function createDispatcher(options: DispatcherOptions) {
     }
     if (name === "use") {
       desktopSessions.setSelected(owner, agent.id);
-      await reply.text("已绑定 " + (agent.title || agent.id) + "。可直接发送文字或附件。");
+      await reply.text("已绑定 " + (agent.title || agent.id) + "。单独发送或转发的附件会先登记，之后可回复原消息或用编号下达指令。");
     } else if (name === "show") {
       await desktopSessions.showHistory(owner, reply, agent, event.message_id);
     } else if (name === "status") {
       await reply.text(`${agent.title || "未命名会话"} · ${agent.id.slice(0, 8)} · ${agent.status}`);
     } else {
-      const isText = event.message_type === "text" || event.message_type === "post";
-      const prompt = match && name === "send" ? match[2] : isText ? extractPrompt(event) : "";
-      if ((!isText && !BOUND_ATTACHMENT_TYPES.has(event.message_type)) || (event.message_type === "text" && !prompt)) {
+      const prompt = match && name === "send" ? match[2] : eventPrompt;
+      if ((kind !== "text" && kind !== "post") || !prompt) {
         await reply.text("绑定会话支持文字、文件、图片、语音和视频。");
         return true;
       }
+      const references = name === "send" ? prompt : instruction;
+      const { attachments, notice } = desktopAttachments.resolve(attachmentOwner, references, event.reply_to || event.root_id);
+      if (notice) {
+        await reply.text(notice);
+        return true;
+      }
+      if (attachments.length > MAX_DESKTOP_ATTACHMENTS) {
+        await reply.text(`每条指令最多引用 ${MAX_DESKTOP_ATTACHMENTS} 个附件，请分开处理。`);
+        return true;
+      }
+      const task = attachments.length ? withDesktopAttachments(prompt, attachments, event.message_id) : prompt;
       const rate = limiter.take(`${event.chat_id}:${event.sender_id}`);
       if (!rate.allowed) {
         await reply.text("请" + formatRetryAfter(rate.retryAfterMs) + "后再试。");
         return true;
       }
       desktopSessions.run(agent, owner, reply, event.message_id,
-        () => prepareDesktopPayload(cliPath, event, prompt, reply));
+        () => prepareDesktopPayload(cliPath, event, task, reply));
     }
     return true;
   }

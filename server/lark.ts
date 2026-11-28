@@ -238,18 +238,36 @@ async function runWithStdin(cliPath: string, args: string[], stdinData: string):
  * Raw message body as JSON (text: {"text":…}, image: {"image_key":…},
  * media/file: {"file_key":…}) — the pre-rendered content loses these keys.
  */
-export async function readRawContent(cliPath: string, messageId: string): Promise<Record<string, unknown> | null> {
+async function readRawMessageItems(cliPath: string, messageId: string): Promise<unknown[]> {
   const payload = await runCli(cliPath, ["api", "GET", "/open-apis/im/v1/messages/" + messageId, "--as", "bot"], "读取原始消息");
   const items = (payload.data as { items?: unknown[] } | undefined)?.items;
-  const first = Array.isArray(items) ? items[0] : null;
-  if (!first || typeof first !== "object") return null;
-  const body = (first as { body?: { content?: unknown } }).body;
+  return Array.isArray(items) ? items : [];
+}
+
+function parseRawMessageBody(item: unknown): Record<string, unknown> | null {
+  if (!item || typeof item !== "object") return null;
+  const body = (item as { body?: { content?: unknown } }).body;
   if (typeof body?.content !== "string") return null;
   try {
     return JSON.parse(body.content) as Record<string, unknown>;
   } catch {
     return null;
   }
+}
+
+export async function readRawContent(cliPath: string, messageId: string): Promise<Record<string, unknown> | null> {
+  const [item] = await readRawMessageItems(cliPath, messageId);
+  return parseRawMessageBody(item);
+}
+
+/** 合并转发的子消息由同一次读取返回，下载资源时使用最外层消息 ID。 */
+export async function readMergedRawContent(cliPath: string, messageId: string) {
+  const items = await readRawMessageItems(cliPath, messageId);
+  return items.flatMap((item) => {
+    if (!item || typeof item !== "object" || !("msg_type" in item) || typeof item.msg_type !== "string") return [];
+    const body = parseRawMessageBody(item);
+    return body ? [{ kind: item.msg_type, body }] : [];
+  });
 }
 
 /** A single message with its sender, used for thread-root context. */

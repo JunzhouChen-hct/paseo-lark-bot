@@ -44,7 +44,7 @@ export function collectPostFiles(value: unknown, output: Map<string, string>, de
     return;
   }
   const record = value as Record<string, unknown>;
-  if (typeof record.file_key === "string" && record.file_key.startsWith("file_")) {
+  if (record.is_folder !== true && typeof record.file_key === "string" && record.file_key.startsWith("file_")) {
     output.set(record.file_key, typeof record.file_name === "string" ? record.file_name : "");
   }
   for (const item of Object.values(record)) collectPostFiles(item, output, depth + 1);
