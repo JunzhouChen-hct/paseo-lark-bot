@@ -1716,7 +1716,7 @@ export function createDispatcher(options: DispatcherOptions) {
     }
     if (name === "use") {
       desktopSessions.setSelected(owner, agent.id);
-      await reply.text("已绑定 " + (agent.title || agent.id) + "。单独发送或转发的附件会先登记，之后可回复原消息或用编号下达指令。");
+      await reply.text("已绑定 " + (agent.title || agent.id) + "。单独发送或转发附件后，下一条任务会关联最新一份。之后可回复原消息或用编号引用。");
     } else if (name === "show") {
       await desktopSessions.showHistory(owner, reply, agent, event.message_id);
     } else if (name === "status") {
@@ -1728,7 +1728,9 @@ export function createDispatcher(options: DispatcherOptions) {
         return true;
       }
       const references = name === "send" ? prompt : instruction;
-      const { attachments, notice } = desktopAttachments.resolve(attachmentOwner, references, event.reply_to || event.root_id);
+      const { attachments, notice, pendingNumber, automatic } = desktopAttachments.resolve(
+        attachmentOwner, references, event.reply_to || event.root_id, !name,
+      );
       if (notice) {
         await reply.text(notice);
         return true;
@@ -1737,14 +1739,21 @@ export function createDispatcher(options: DispatcherOptions) {
         await reply.text(`每条指令最多引用 ${MAX_DESKTOP_ATTACHMENTS} 个附件，请分开处理。`);
         return true;
       }
-      const task = attachments.length ? withDesktopAttachments(prompt, attachments, event.message_id) : prompt;
+      const task = attachments.length ? withDesktopAttachments(prompt, attachments, event.message_id, automatic) : prompt;
       const rate = limiter.take(`${event.chat_id}:${event.sender_id}`);
       if (!rate.allowed) {
         await reply.text("请" + formatRetryAfter(rate.retryAfterMs) + "后再试。");
         return true;
       }
-      desktopSessions.run(agent, owner, reply, event.message_id,
-        () => prepareDesktopPayload(cliPath, event, task, reply));
+      const settleAttachment = pendingNumber === undefined ? undefined : desktopAttachments.reserve(pendingNumber);
+      desktopSessions.run(agent, owner, reply, event.message_id, () => prepareDesktopPayload(cliPath, event, task, reply),
+        settleAttachment && ((sent) => {
+          try {
+            settleAttachment(sent);
+          } catch (error) {
+            log("保存附件关联状态失败", error instanceof Error ? error.message : String(error));
+          }
+        }));
     }
     return true;
   }

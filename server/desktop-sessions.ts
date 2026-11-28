@@ -44,6 +44,7 @@ interface DesktopRequest {
   messageId: string;
   bindingRevision?: number;
   prepare: () => Promise<DesktopPayload | null>;
+  onDispatch?: (sent: boolean) => void;
   receipt: Promise<void>;
 }
 interface PendingTurn {
@@ -503,14 +504,14 @@ export function createDesktopSessions(paseo: Paseo, storePath?: string) {
 
   async function trackTurn(pending: PendingTurn) {
     const { signal } = pending.controller;
-    const { agent, reply, messageId, prepare, receipt } = pending.request;
-    const handle = paseo.agents.ref(agent.id);
+    const { agent, reply, messageId, prepare, onDispatch, receipt } = pending.request;
     const deadline = Date.now() + TURN_TIMEOUT_MS;
     let payload: DesktopPayload | undefined;
     let modelStatus = "";
     let started = false;
     let delivered = false;
     try {
+      const handle = paseo.agents.ref(agent.id);
       while (Date.now() < deadline) {
         if (signal.aborted) return;
         const current = (await handle.refresh())?.agent;
@@ -534,6 +535,7 @@ export function createDesktopSessions(paseo: Paseo, storePath?: string) {
           pending.dispatched = true;
           await handle.send(prompt, { messageId, ...attachments });
           started = true;
+          onDispatch?.(true);
           break;
         }
         await delay(STATUS_RETRY_MS, undefined, { signal });
@@ -591,6 +593,7 @@ export function createDesktopSessions(paseo: Paseo, storePath?: string) {
         await reply.text(started ? "结果回传中断，请在 Paseo 查看原会话。" : "发送状态未确认，请先在 Paseo 核对。");
       }
     } finally {
+      if (!started) onDispatch?.(false);
       if (!pending.dispatched) payload?.discard?.();
       await receipt;
       await reply.finishReceipt(delivered);
@@ -613,12 +616,18 @@ export function createDesktopSessions(paseo: Paseo, storePath?: string) {
     }).catch(() => undefined);
   }
 
-  function run(agent: Agent, owner: Owner, reply: Reply, messageId: string, prepare: DesktopRequest["prepare"]) {
-    if (disposed) return;
+  function run(
+    agent: Agent, owner: Owner, reply: Reply, messageId: string,
+    prepare: DesktopRequest["prepare"], onDispatch?: DesktopRequest["onDispatch"],
+  ) {
+    if (disposed) {
+      onDispatch?.(false);
+      return;
+    }
     const queue = queues.get(agent.id) ?? [];
     const receipt = reply.startReceipt().catch(() => undefined);
     queue.push({
-      agent, owner, reply, messageId, prepare, receipt,
+      agent, owner, reply, messageId, prepare, onDispatch, receipt,
       bindingRevision: selected(owner) === agent.id ? bindingRevision(owner) : undefined,
     });
     queues.set(agent.id, queue);
@@ -634,9 +643,13 @@ export function createDesktopSessions(paseo: Paseo, storePath?: string) {
     const pending = runs.get(agentId);
     const cancelPending = pending && !pending.dispatched && !pending.controller.signal.aborted &&
       sameOwner(pending.request);
-    if (cancelPending) pending.controller.abort();
+    if (cancelPending) {
+      pending.controller.abort();
+      pending.request.onDispatch?.(false);
+    }
     for (const request of queue) {
       if (sameOwner(request)) {
+        request.onDispatch?.(false);
         void request.receipt.then(() => request.reply.finishReceipt(false)).catch(() => undefined);
       }
     }
@@ -748,6 +761,7 @@ export function createDesktopSessions(paseo: Paseo, storePath?: string) {
       for (const run of runs.values()) run.controller.abort();
       for (const queue of queues.values()) {
         for (const request of queue) {
+          request.onDispatch?.(false);
           void request.receipt.then(() => request.reply.finishReceipt(false)).catch(() => undefined);
         }
       }
