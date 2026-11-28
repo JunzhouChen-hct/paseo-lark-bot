@@ -6,10 +6,10 @@ import { collectImageKeys, collectPostFiles } from "./media.ts";
 
 const FILE_MESSAGE_TYPES = new Set(["file", "media", "audio", "video"]);
 export const DESKTOP_ATTACHMENT_TYPES = new Set(["image", ...FILE_MESSAGE_TYPES, "merge_forward"]);
-export const MAX_DESKTOP_ATTACHMENTS = 8;
 const MAX_RECORDS = 200;
 const KEEP_MS = 24 * 60 * 60 * 1000;
-const RECENT_ATTACHMENT = /(?:[这那][个份些张]|(?:刚才|刚刚|刚|最近|上次)(?:(?:发|转发)(?:来|给你)?)?的)(附件|文件|图片|日志|压缩包|视频|语音)/;
+const RECENT_ATTACHMENT = /(?:[这那][个份张]|(?:刚才|刚刚|刚|最近|上次)(?:(?:发|转发)(?:来|给你)?)?的)(附件|文件|图片|日志|压缩包|视频|语音)/;
+const ATTACHMENT_BATCH = /(?:(?:前面|之前|刚才|刚刚|刚|上次)(?:(?:发|转发)(?:来|给你)?)?的?[^\S\n]*[这那]?|[这那])[^\S\n]*(?:(\d+|[一二两三四五六七八九十]+|几)[^\S\n]*[个份张]|些|批)[^\S\n]*(附件|文件|图片|日志|压缩包|视频|语音)/;
 const DOWNLOAD_ROOT = "~/Downloads/飞书附件";
 
 type Resource = { fileKey: string; type: "file" | "image"; name: string };
@@ -26,6 +26,8 @@ const attachmentSchema = z.object({
   name: z.string(),
   recordedAt: z.number(),
   awaitingTask: z.boolean().default(false),
+  batchId: z.string().optional(),
+  batchOpen: z.boolean().default(false),
 });
 type Attachment = z.infer<typeof attachmentSchema>;
 
@@ -56,6 +58,19 @@ export function postInstruction(prompt: string): string {
 
 function label(attachment: Attachment): string {
   return `A${attachment.number} · ${attachment.name || (attachment.type === "image" ? "图片" : "附件")}`;
+}
+
+function matchesKind(attachment: Attachment, kind: string): boolean {
+  return kind === "附件" || attachment.type === (kind === "图片" ? "image" : "file");
+}
+
+function batchCount(value: string): number {
+  if (/^\d+$/.test(value)) return Number(value);
+  const digits = "零一二三四五六七八九";
+  if (!/^(?:[一二两三四五六七八九]|[一二两三四五六七八九]?十[一二三四五六七八九]?)$/.test(value)) return NaN;
+  const [tens, ones] = value.replace("两", "二").split("十");
+  if (ones === undefined) return digits.indexOf(tens);
+  return (tens ? digits.indexOf(tens) : 1) * 10 + (ones ? digits.indexOf(ones) : 0);
 }
 
 export function createDesktopAttachments(path: string | undefined, now: () => number) {
@@ -94,14 +109,20 @@ export function createDesktopAttachments(path: string | undefined, now: () => nu
 
   return {
     record(owner: AttachmentOwner, messageId: string, resources: Resource[]): string {
-      let recorded = recent(owner).filter((entry) => entry.messageId === messageId);
+      if (resources.length > MAX_RECORDS) return `单条消息最多登记 ${MAX_RECORDS} 份附件，请分开发送。`;
+      const available = recent(owner);
+      let recorded = available.filter((entry) => entry.messageId === messageId);
       if (!recorded.length) {
         const time = now();
+        const latest = available.at(-1);
+        const batchId = latest?.batchOpen && latest.batchId ? latest.batchId : messageId;
         recorded = resources.map(({ fileKey, type, name }, offset) => ({
           ...owner, messageId, fileKey, type,
           name: basename(name.replace(/\\/g, "/")).replace(/[\u0000-\u001f\u007f]/g, "_").trim().slice(0, 160),
           number: nextNumber + offset, recordedAt: time,
           awaitingTask: offset === resources.length - 1,
+          batchId,
+          batchOpen: offset === resources.length - 1,
         }));
         const updated = [...entries.filter((entry) => entry.recordedAt >= time - KEEP_MS), ...recorded].slice(-MAX_RECORDS);
         const next = nextNumber + recorded.length;
@@ -112,40 +133,83 @@ export function createDesktopAttachments(path: string | undefined, now: () => nu
       return "已记录附件。下一条任务默认关联最新一份，24 小时内也可回复原消息或用编号引用。\n" + recorded.map(label).join("\n");
     },
 
+    closeBatch(owner: AttachmentOwner): void {
+      const latest = recent(owner).at(-1);
+      if (!latest?.batchOpen) return;
+      entries = entries.map((entry) => entry.number === latest.number ? { ...entry, batchOpen: false } : entry);
+      save(entries, nextNumber);
+    },
+
     resolve(owner: AttachmentOwner, prompt: string, replyTo: string | undefined, allowAutomatic: boolean): {
       attachments: Attachment[]; notice?: string; pendingNumber?: number; automatic?: boolean;
     } {
       const available = recent(owner);
       const latest = available.at(-1);
       const next = allowAutomatic && latest?.awaitingTask && !reserved.has(latest.number) ? latest : undefined;
-      const numbers = [...new Set(Array.from(
-        prompt.matchAll(/(?<![a-z0-9_])A([1-9][0-9]*)(?![a-z0-9_])/gi),
-        (match) => "A" + match[1],
-      ))];
-      const byNumber = available.filter((entry) => numbers.includes("A" + entry.number));
+      const references = Array.from(
+        prompt.matchAll(/(?<![a-z0-9_])A([1-9][0-9]*)(?![a-z0-9_])(?:[^\S\n]*(?:到|至|[-~～–—])[^\S\n]*A([1-9][0-9]*)(?![a-z0-9_]))?/gi),
+        ([, first, last]) => {
+          const start = Number(first);
+          const end = last ? Number(last) : start;
+          return { first, last, low: Math.min(start, end), high: Math.max(start, end) };
+        },
+      );
       const quoted = replyTo ? available.filter((entry) => entry.messageId === replyTo) : [];
       const namesAttachments = /附件|文件|图片|日志|压缩包|视频|语音|下载|转发/.test(prompt);
-      if (numbers.length && (byNumber.length || quoted.length || namesAttachments)) {
-        const missing = numbers.filter((number) => !byNumber.some((entry) => "A" + entry.number === number));
+      const known = references.some(({ low, high }) =>
+        available.some(({ number }) => number >= low && number <= high));
+      const hasRange = references.some(({ last }) => Boolean(last));
+      if (references.length && (known || quoted.length || namesAttachments || (hasRange && available.length))) {
+        const numbers = new Set<string>();
+        for (const { first, last, low, high } of references) {
+          if (!last) {
+            numbers.add("A" + first);
+            continue;
+          }
+          if (!Number.isSafeInteger(high)) {
+            return { attachments: [], notice: "附件编号范围无效，请核对两端的编号。" };
+          }
+          if (high - low >= MAX_RECORDS) {
+            return { attachments: [], notice: `附件索引最多保留 ${MAX_RECORDS} 条记录，请缩小编号范围。` };
+          }
+          for (let number = low; number <= high; number += 1) numbers.add("A" + number);
+        }
+        const byNumber = available.filter(({ number }) => numbers.has("A" + number));
+        const missing = [...numbers].filter((number) => !byNumber.some((entry) => "A" + entry.number === number));
         if (missing.length) {
           return { attachments: [], notice: `找不到附件 ${missing.join("、")}。请核对编号或重新转发。` };
         }
         return { attachments: byNumber, pendingNumber: next?.number };
       }
+      const batch = ATTACHMENT_BATCH.exec(prompt);
+      if (batch) {
+        const [, quantity, kind] = batch;
+        const anchor = quoted.at(-1) ?? latest;
+        const candidates = available.filter((entry) =>
+          (entry.batchId ?? entry.messageId) === (anchor?.batchId ?? anchor?.messageId) && matchesKind(entry, kind));
+        const specifiedCount = Boolean(quantity && quantity !== "几");
+        if (!specifiedCount && anchor && !anchor.batchId && !quoted.length &&
+            available.some((entry) => entry.messageId !== anchor.messageId && matchesKind(entry, kind))) {
+          return { attachments: [], notice: "原有附件缺少连续发送的记录，请用编号引用，或重新连续转发。" };
+        }
+        const count = specifiedCount ? batchCount(quantity) : candidates.length;
+        if (specifiedCount && (!Number.isSafeInteger(count) || count < 1)) {
+          return { attachments: [], notice: "请用正整数指定要处理的附件数量。" };
+        }
+        if (!candidates.length || count > candidates.length) {
+          return {
+            attachments: [],
+            notice: `这批连续发送的${kind}只有 ${candidates.length} 份可引用。请连续重发所需附件，或直接指定编号。`,
+          };
+        }
+        return { attachments: candidates.slice(-count), pendingNumber: next?.number };
+      }
       if (quoted.length) return { attachments: quoted, pendingNumber: next?.number };
       const reference = RECENT_ATTACHMENT.exec(prompt);
       if (reference) {
-        const candidates = available.filter((entry) =>
-          reference[1] === "附件" || entry.type === (reference[1] === "图片" ? "image" : "file"));
-        const candidate = candidates.at(-1);
+        const candidate = available.findLast((entry) => matchesKind(entry, reference[1]));
         if (!candidate) {
           return { attachments: [], notice: "没有找到近期登记的对应附件，请先转发附件。" };
-        }
-        if (/[这那]些/.test(reference[0]) && candidates.length > 1) {
-          return {
-            attachments: [],
-            notice: "有多份附件。请回复对应的附件消息，或在指令里写编号。\n" + candidates.slice(-MAX_DESKTOP_ATTACHMENTS).map(label).join("\n"),
-          };
         }
         return { attachments: [candidate], pendingNumber: next?.number };
       }

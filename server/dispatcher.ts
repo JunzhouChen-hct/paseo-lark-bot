@@ -96,7 +96,6 @@ import {
   createDesktopAttachments,
   desktopResources,
   DESKTOP_ATTACHMENT_TYPES,
-  MAX_DESKTOP_ATTACHMENTS,
   postInstruction,
   withDesktopAttachments,
   type AttachmentOwner,
@@ -239,6 +238,7 @@ export interface DispatcherOptions {
 const UNMATCHED_KEEP = 20;
 /** Images attached per turn, and cached per message, respectively. */
 const MAX_IMAGES_PER_TURN = 4;
+const MAX_BOUND_INLINE_ATTACHMENTS = 8;
 const MAX_BOUND_ATTACHMENT_BYTES = 50 * 1024 * 1024;
 const MAX_BOUND_INLINE_IMAGE_BYTES = 15 * 1024 * 1024;
 const ATTACHMENT_MIME: Record<string, string> = {
@@ -1528,8 +1528,8 @@ export function createDispatcher(options: DispatcherOptions) {
         await reply.text("没有找到可发送的附件或文字。");
         return null;
       }
-      if (resources.length > MAX_DESKTOP_ATTACHMENTS) {
-        await reply.text(`单条消息最多发送 ${MAX_DESKTOP_ATTACHMENTS} 个附件，请分开发送。`);
+      if (resources.length > MAX_BOUND_INLINE_ATTACHMENTS) {
+        await reply.text(`单条消息最多发送 ${MAX_BOUND_INLINE_ATTACHMENTS} 个附件，请分开发送。`);
         return null;
       }
       const inline: NonNullable<DesktopPayload["images"]> = [];
@@ -1644,9 +1644,8 @@ export function createDispatcher(options: DispatcherOptions) {
         }
       }
       if (!unique.size) {
+        desktopAttachments.closeBatch(owner);
         await reply.text("这条消息里没有找到可登记的附件。请单独转发文件、图片、语音或视频。");
-      } else if (unique.size > MAX_DESKTOP_ATTACHMENTS) {
-        await reply.text(`单条消息最多登记 ${MAX_DESKTOP_ATTACHMENTS} 个附件，请分开发送。`);
       } else if (await reply.allowed()) {
         await reply.text(desktopAttachments.record(owner, messageId, [...unique.values()]));
       }
@@ -1668,6 +1667,18 @@ export function createDispatcher(options: DispatcherOptions) {
     const selected = desktopSessions.selected(owner);
     const name = command?.name;
     const args = command?.args ?? "";
+    const kind = event.message_type;
+    const eventPrompt = extractPrompt(event);
+    const instruction = kind === "post" ? postInstruction(eventPrompt) : eventPrompt;
+    if (selected && !name && (DESKTOP_ATTACHMENT_TYPES.has(kind) || (kind === "post" && !instruction))) {
+      await recordDesktopAttachments(cliPath, attachmentOwner, event, reply);
+      return true;
+    }
+    try {
+      desktopAttachments.closeBatch(attachmentOwner);
+    } catch (error) {
+      log("保存附件批次状态失败", error instanceof Error ? error.message : String(error));
+    }
     if (name === "agents" || name === "list") {
       await desktopSessions.showList(owner, reply, event.message_id, /^\d+$/.test(args) ? Number(args) : 1);
       return true;
@@ -1690,14 +1701,6 @@ export function createDispatcher(options: DispatcherOptions) {
       return false;
     }
     if (!name && !selected) return false;
-
-    const kind = event.message_type;
-    const eventPrompt = extractPrompt(event);
-    const instruction = kind === "post" ? postInstruction(eventPrompt) : eventPrompt;
-    if (!name && (DESKTOP_ATTACHMENT_TYPES.has(kind) || (kind === "post" && !instruction))) {
-      await recordDesktopAttachments(cliPath, attachmentOwner, event, reply);
-      return true;
-    }
 
     const match = /^(\S+)\s+([\s\S]+)$/.exec(args);
     if (name === "send" && !match) {
@@ -1733,10 +1736,6 @@ export function createDispatcher(options: DispatcherOptions) {
       );
       if (notice) {
         await reply.text(notice);
-        return true;
-      }
-      if (attachments.length > MAX_DESKTOP_ATTACHMENTS) {
-        await reply.text(`每条指令最多引用 ${MAX_DESKTOP_ATTACHMENTS} 个附件，请分开处理。`);
         return true;
       }
       const task = attachments.length ? withDesktopAttachments(prompt, attachments, event.message_id, automatic) : prompt;
