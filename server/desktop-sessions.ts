@@ -86,7 +86,7 @@ const TIMELINE_READ_ATTEMPTS = 4;
 const MAX_RESULT_CHARS = 4_000;
 const RESULT_CHOICES = 8;
 const SERVICE_TIER_LABELS = new Map([["default", "normal"], ["priority", "fast"]]);
-const MAX_HISTORY_LINE_CHARS = 380;
+const MAX_HISTORY_MESSAGE_CHARS = 380;
 const PAGE_FETCH_SIZE = 100;
 const ALL_FILTER_OPTIONS = "all";
 const FILTER_LABELS = { project: "项目", workspace: "工作区" } as const;
@@ -110,6 +110,9 @@ function plain(content: string) {
 }
 function text(content: string) {
   return { tag: "div", text: plain(content) };
+}
+function escapeCardMentions(value: string) {
+  return value.replace(/<(\/?(?:at|person)(?=[\s/>]))/gi, "&#60;$1");
 }
 function title(agent: Agent) {
   return agent.title?.trim() || "未命名会话";
@@ -404,13 +407,17 @@ export function createDesktopSessions(paseo: Paseo, storePath?: string) {
     state.older = page.hasOlder && page.startCursor ? { id: agent.id, cursor: page.startCursor } : undefined;
     const messages = page.entries.flatMap(({ item }) => {
       if (item.type !== "user_message" && item.type !== "assistant_message") return [];
+      const body = escapeCardMentions(item.text).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, "").trim();
+      if (!body) return [];
       const speaker = item.type === "user_message" ? "用户" : "Paseo";
-      return [speaker + "\n" + compact(item.text.trim(), MAX_HISTORY_LINE_CHARS)];
+      const { chunks } = splitReply(body, MAX_HISTORY_MESSAGE_CHARS, 2);
+      const suffix = chunks.length > 1 ? "\n\n_内容较长，完整消息见 Paseo 时间线。_" : "";
+      return [{ tag: "markdown", content: `**${speaker}**\n\n${chunks[0]}${suffix}` }];
     });
     const controls = [button(id, "refresh", "会话列表", state.older ? "default" : "primary_filled")];
     if (state.older) controls.unshift(button(id, "older", "更早", "primary_filled"));
     return card("历史 · " + compact(title(agent), 90), [
-      text(messages.join("\n\n") || "本页没有对话文本。"),
+      ...(messages.length ? messages : [text("本页没有对话文本。")]),
       buttons(controls),
     ]);
   }
@@ -488,7 +495,7 @@ export function createDesktopSessions(paseo: Paseo, storePath?: string) {
     const body = outcome.kind === "failed" ? outcome.error.message
       : outcome.kind === "canceled" ? outcome.reason || "此轮已停止。"
       : answer || "本轮没有文本回复。";
-    const safeBody = body.replace(/<(\/?(?:at|person)(?=[\s/>]))/gi, "&#60;$1");
+    const safeBody = escapeCardMentions(body);
     const { chunks, clipped } = splitReply(safeBody, MAX_RESULT_CHARS, reply.maxReplyChunks);
     const agents = await listAgents().catch(() => []);
     const modelDetails = modelStatus ? [{

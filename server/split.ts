@@ -11,8 +11,12 @@ export interface SplitResult {
   clipped: boolean;
 }
 
-const FENCE = /^\s*(```|~~~)/;
-const CLOSING_FENCE = "\n```";
+interface CodeFence {
+  line: string;
+  marker: string;
+}
+
+const FENCE = /^\s*(`{3,}|~{3,})(.*)$/;
 /** Leave room for the part label ("（3/4）") the dispatcher appends. */
 const LABEL_RESERVE = 12;
 
@@ -48,24 +52,28 @@ export function splitReply(text: string, limit: number, maxChunks = 4): SplitRes
   const chunks: string[] = [];
   let current: string[] = [];
   let currentLen = 0;
-  /** Opening fence line while inside a code block, else null. */
-  let openFence: string | null = null;
+  let openFence: CodeFence | null = null;
 
   const flush = (): void => {
     if (current.length === 0) return;
     const body = current.join("\n");
-    chunks.push(openFence ? body + CLOSING_FENCE : body);
+    chunks.push(openFence ? body + "\n" + openFence.marker : body);
     // Re-open the same fence (including its language tag) in the next part.
-    current = openFence ? [openFence] : [];
-    currentLen = openFence ? openFence.length + 1 : 0;
+    current = openFence ? [openFence.line] : [];
+    currentLen = openFence?.line.length ?? 0;
   };
 
   for (const line of lines) {
-    const fenceLine = FENCE.test(line);
-    // A fence line toggles the block; it is a closing fence when one is open.
-    const nextFence: string | null = fenceLine ? (openFence ? null : line.trim()) : openFence;
+    const fence = FENCE.exec(line);
+    const marker = fence?.[1];
+    let nextFence: CodeFence | null = openFence;
+    if (marker && !openFence) {
+      nextFence = { line: line.trim(), marker };
+    } else if (marker && openFence && marker.startsWith(openFence.marker) && !fence?.[2]?.trim()) {
+      nextFence = null;
+    }
     const separator = current.length > 0 ? 1 : 0;
-    const reserve = nextFence ? CLOSING_FENCE.length : 0;
+    const reserve = nextFence ? nextFence.marker.length + 1 : 0;
     const needed = line.length + separator + reserve;
 
     if (currentLen + needed > safeLimit && current.length > 0) {
@@ -80,7 +88,7 @@ export function splitReply(text: string, limit: number, maxChunks = 4): SplitRes
   }
   if (current.length > 0) {
     const body = current.join("\n");
-    chunks.push(openFence ? body + CLOSING_FENCE : body);
+    chunks.push(openFence ? body + "\n" + openFence.marker : body);
   }
 
   if (chunks.length <= maxChunks) return { chunks, clipped: false };
